@@ -308,3 +308,24 @@ def test_plain_nets_are_tagged():
                             overrides=["+experiment=cifar10_resnet", "model.residual=false"])
     choices = {"model": "cifar_resnet", "data": "cifar10"}
     assert run_tags(cfg, choices) == ["cifar10", "cifar_resnet", "plain", "BatchNorm2d"]
+
+
+def test_training_goes_on_without_wandb_if_it_fails_to_start(monkeypatch, tmp_path, caplog):
+    """E.g. ServicePollForTokenError: wandb's service process did not answer in time."""
+    from types import SimpleNamespace
+
+    from omegaconf import OmegaConf
+
+    import nstudy.main as main
+
+    def failing_logger(*args, **kwargs):
+        raise RuntimeError("Failed to read port info after 30.0 seconds")
+
+    monkeypatch.setattr(main, "WandbLogger", failing_logger)
+    monkeypatch.setattr(main, "HydraConfig", SimpleNamespace(
+        get=lambda: SimpleNamespace(runtime=SimpleNamespace(choices={"model": "cifar_resnet"}))))
+    monkeypatch.setattr(main, "run_tags", lambda cfg, choices: [])
+    cfg = OmegaConf.create({"wandb": {"mode": "offline", "project": "p", "entity": None, "group": None,
+                                      "name": None, "tags": [], "notes": None}})
+    assert main.start_wandb(cfg, str(tmp_path)) is None
+    assert "wandb did not start" in caplog.text

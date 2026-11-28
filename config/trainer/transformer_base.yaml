@@ -18,8 +18,9 @@ log_every: 100
 # Held-out splits evaluated every eval_every updates. Each runs beam search over
 # the whole split; test (newstest2014) is evaluated at the end of training.
 eval_splits: [val]
-# fp32 as in the papers, or bf16 (autocast) for speed. Keep it the same across compared runs.
-precision: fp32
+# bf16: the forward pass in bfloat16 autocast (mixed precision: fp32 weights, optimizer
+# and norms), for speed; fp32 as in the paper. Keep it the same across compared runs.
+precision: bf16
 optimizer:
   _target_: torch.optim.Adam
   _partial_: true

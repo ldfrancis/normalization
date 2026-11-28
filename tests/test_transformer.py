@@ -311,25 +311,35 @@ def test_source_padding_does_not_change_the_output():
 
 
 @pytest.mark.parametrize(
-    "name, expected_params",
-    [("transformer_base", BASE_PARAMS), ("transformer_big", BIG_PARAMS)],
+    "name, d_model, paper_params",
+    [("transformer_base", 512, BASE_PARAMS), ("transformer_big", 1024, BIG_PARAMS)],
 )
-def test_hydra_config_builds_the_requested_model(name, expected_params):
+def test_hydra_config_builds_pre_norm_by_default(name, d_model, paper_params):
+    """The configs default to pre-norm: the paper's model plus one final LayerNorm
+    (weight and bias) after each stack."""
     hydra = pytest.importorskip("hydra")
     with hydra.initialize_config_dir(config_dir=str(CONFIG_DIR), version_base=None):
         cfg = hydra.compose(config_name="config", overrides=[f"model={name}"])
-    assert count_params(hydra.utils.instantiate(cfg.model)) == expected_params
+    model = hydra.utils.instantiate(cfg.model)
+    assert all(layer.norm_first for layer in [*model.encoder, *model.decoder])
+    assert model.encoder_norm is not None and model.decoder_norm is not None
+    assert count_params(model) == paper_params + 2 * 2 * d_model
 
 
-def test_hydra_config_can_switch_to_pre_norm():
+@pytest.mark.parametrize(
+    "name, expected_params",
+    [("transformer_base", BASE_PARAMS), ("transformer_big", BIG_PARAMS)],
+)
+def test_hydra_config_can_switch_to_the_papers_post_norm(name, expected_params):
     hydra = pytest.importorskip("hydra")
     with hydra.initialize_config_dir(config_dir=str(CONFIG_DIR), version_base=None):
         cfg = hydra.compose(
-            config_name="config", overrides=["model=transformer_base", "model.norm_first=true"]
+            config_name="config", overrides=[f"model={name}", "model.norm_first=false"]
         )
     model = hydra.utils.instantiate(cfg.model)
-    assert all(layer.norm_first for layer in [*model.encoder, *model.decoder])
-    assert model.encoder_norm is not None
+    assert not any(layer.norm_first for layer in [*model.encoder, *model.decoder])
+    assert count_params(model) == expected_params
+    assert model.encoder_norm is None and model.decoder_norm is None
 
 
 # ---------------------------------------------------------------------------

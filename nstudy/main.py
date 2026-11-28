@@ -100,24 +100,33 @@ def build_trainer(cfg: DictConfig, output_dir: str, logger: Logger | None = None
 
 
 def start_wandb(cfg: DictConfig, output_dir: str) -> WandbLogger | None:
-    """The wandb run of this training run, on rank 0 only, unless wandb is disabled."""
+    """The wandb run of this training run, on rank 0 only, unless wandb is disabled.
+
+    None if wandb fails to start: training goes on without it.
+    """
     if not distributed.is_main() or cfg.wandb.mode == "disabled":
         return None
     choices = dict(HydraConfig.get().runtime.choices)
     config = OmegaConf.to_container(cfg, resolve=True)
     config["world_size"] = distributed.world_size()
     config["choices"] = choices
-    return WandbLogger(
-        output_dir,
-        config=config,
-        project=cfg.wandb.project,
-        entity=cfg.wandb.entity,
-        group=cfg.wandb.group,
-        name=cfg.wandb.name,
-        tags=run_tags(cfg, choices) + list(cfg.wandb.tags),
-        notes=cfg.wandb.notes,
-        mode=cfg.wandb.mode,
-    )
+    # wandb failing to start (e.g. its service process not answering on a busy
+    # node) must not stop training: metrics.jsonl has every row anyway.
+    try:
+        return WandbLogger(
+            output_dir,
+            config=config,
+            project=cfg.wandb.project,
+            entity=cfg.wandb.entity,
+            group=cfg.wandb.group,
+            name=cfg.wandb.name,
+            tags=run_tags(cfg, choices) + list(cfg.wandb.tags),
+            notes=cfg.wandb.notes,
+            mode=cfg.wandb.mode,
+        )
+    except Exception:
+        log.exception("wandb did not start; training without it (metrics.jsonl is still written)")
+        return None
 
 
 @hydra.main(config_path="../config", config_name="config", version_base=None)
