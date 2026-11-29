@@ -468,3 +468,41 @@ def test_learn_alpha_option_reaches_the_layer(norm):
         cfg = hydra.compose(config_name="config", overrides=[f"norm={norm}", "model.norm_layer.learn_alpha=false"])
     layer = instantiate(cfg.model.norm_layer)(16)
     assert not layer.learn_alpha and "alpha" not in dict(layer.named_parameters())
+
+
+@pytest.mark.parametrize("cls", [DynamicTanh, DynamicSoftsign, DynamicScale])
+def test_gamma_from_one_plus_inv_sqrt_d(cls):
+    layer = cls(16, gamma_init="one_plus_inv_sqrt_d")
+    assert torch.allclose(layer.weight, torch.full((16,), 1.25))  # 1 + 1/sqrt(16)
+    assert torch.equal(layer.bias, torch.zeros(16))
+    assert torch.equal(cls(16).weight, torch.ones(16))  # the default is unchanged
+    with pytest.raises(ValueError):
+        cls(16, gamma_init="two")
+
+
+@pytest.mark.parametrize("cls", [DynamicTanh, DynamicScale])
+def test_gamma_from_one_plus_inv_sqrt_fan_in_in_a_resnet(cls):
+    model = cifar_resnet(depth=8, norm_layer=partial(cls, gamma_init="one_plus_inv_sqrt_d"))
+    for conv, norm in model.conv_norm_pairs():
+        fan_in = conv.in_channels * conv.kernel_size[0] * conv.kernel_size[1]
+        assert torch.allclose(norm.weight, torch.full_like(norm.weight, 1 + fan_in**-0.5))
+        if cls is DynamicScale:  # alpha still starts at 1 / sqrt(fan-in)
+            assert torch.allclose(norm.alpha, torch.tensor([fan_in**-0.5]))
+    plain = cifar_resnet(depth=8, norm_layer=partial(DynamicTanh))
+    assert all(torch.equal(n.weight, torch.ones_like(n.weight)) for _, n in plain.conv_norm_pairs())
+
+
+def test_dyscale_without_alpha_takes_no_gamma_init():
+    with pytest.raises(ValueError):
+        DynamicScale(16, learn_alpha=False, gamma_init="one_plus_inv_sqrt_d")
+
+
+def test_gamma_init_reaches_the_layer_from_the_config():
+    from hydra import compose, initialize_config_dir
+    from hydra.utils import instantiate
+
+    with initialize_config_dir(config_dir=str(Path(__file__).resolve().parents[1] / "config"), version_base=None):
+        cfg = compose("config", overrides=["+experiment=cifar10_resnet", "model.depth=8", "norm=dyt",
+                                           "model.norm_layer.gamma_init=one_plus_inv_sqrt_d"])
+    model = instantiate(cfg.model)
+    assert torch.allclose(model.bn1.weight, torch.full_like(model.bn1.weight, 1 + 27**-0.5))  # 3 x 3 x 3

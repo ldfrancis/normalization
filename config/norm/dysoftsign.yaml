@@ -7,6 +7,10 @@ alpha_init: 0.5
 per_channel_alpha: false
 # false: alpha stays at its initial value (a buffer, not trained); only gamma and beta learn.
 learn_alpha: true
+# gamma's initial value: one (1), or one_plus_inv_sqrt_d (1 + 1/sqrt(d), d = d_model in the
+# Transformer or the fan-in in_channels * k * k of the conv before the norm in a ResNet).
+# beta starts at 0 either way.
+gamma_init: one
 # false drops beta; a ResNet's convs then have no bias at all.
 bias: true
 # Dropout on the layer's output (after gamma and beta) in training; 0 for none.

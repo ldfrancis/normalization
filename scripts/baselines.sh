@@ -24,7 +24,10 @@
 #                     Hadamard rotation of the channels before gamma and beta),
 #           FIXED_ALPHA (set to 1, NORM=dyt|dyt_channel|dysoftsign: alpha stays at its initial
 #                     value; NORM=dyscale: no alpha, gamma starts at 1/sqrt(fan-in) instead),
-#           OUT (run directory, default outputs/baselines/<data>_<model>[_<norm>][_lrmult<m>][_drop<p>|_drop2d<p>][_hadamard][_fixedalpha]_seed<seed>).
+#           GAMMA_INIT (NORM=dyt|dyt_channel|dysoftsign|dyscale: one_plus_inv_sqrt_d starts gamma at
+#                     1 + 1/sqrt(d), d the fan-in of the conv before the norm (ResNets) or d_model;
+#                     default: gamma from 1),
+#           OUT (run directory, default outputs/baselines/<data>_<model>[_<norm>][_lrmult<m>][_drop<p>|_drop2d<p>][_hadamard][_fixedalpha][_gamma_<init>]_seed<seed>).
 #
 #   MODEL=resnet56 DATA=cifar10 NORM=dyt ./scripts/baselines.sh
 #
@@ -69,7 +72,7 @@ case "$DATA:$MODEL" in
 esac
 
 GPUS=${GPUS:-$default_gpus}
-setting=${DATA}_${MODEL}${NORM:+_$NORM}${FIRST_LAYER_LR_MULT:+_lrmult$FIRST_LAYER_LR_MULT}${DROPOUT:+_drop$DROPOUT}${DROPOUT_CHANNELS:+_drop2d$DROPOUT_CHANNELS}${HADAMARD:+_hadamard}${FIXED_ALPHA:+_fixedalpha}
+setting=${DATA}_${MODEL}${NORM:+_$NORM}${FIRST_LAYER_LR_MULT:+_lrmult$FIRST_LAYER_LR_MULT}${DROPOUT:+_drop$DROPOUT}${DROPOUT_CHANNELS:+_drop2d$DROPOUT_CHANNELS}${HADAMARD:+_hadamard}${FIXED_ALPHA:+_fixedalpha}${GAMMA_INIT:+_gamma_$GAMMA_INIT}
 [[ -n "${NORM:-}" ]] && overrides+=("norm=$NORM")
 [[ -n "${DROPOUT:-}" ]] && overrides+=("model.norm_layer.dropout=$DROPOUT")
 if [[ -n "${DROPOUT_CHANNELS:-}" ]]; then
@@ -78,6 +81,7 @@ if [[ -n "${DROPOUT_CHANNELS:-}" ]]; then
 fi
 [[ -n "${HADAMARD:-}" ]] && overrides+=("model.norm_layer.hadamard=true")
 [[ -n "${FIXED_ALPHA:-}" ]] && overrides+=("model.norm_layer.learn_alpha=false")
+[[ -n "${GAMMA_INIT:-}" ]] && overrides+=("model.norm_layer.gamma_init=$GAMMA_INIT")
 [[ -n "${FIRST_LAYER_LR_MULT:-}" ]] &&
   overrides+=("trainer.first_layer_lr_multiplier=$FIRST_LAYER_LR_MULT")
 OUT=${OUT:-outputs/baselines/${setting}_seed${SEED}}

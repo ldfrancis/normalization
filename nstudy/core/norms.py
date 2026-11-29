@@ -17,7 +17,10 @@ own, with no statistics over the batch or the features:
 BatchNorm and LayerNorm, so ``nstudy/norm_io.py`` can take them out to show
 ``f`` itself. ``alpha`` is one learned number per layer, or one per channel
 with ``per_channel_alpha=True``; ``learn_alpha=False`` keeps it fixed at its
-initial value. ``bias=False`` drops ``beta``. ``hadamard=True``
+initial value. ``bias=False`` drops ``beta``. ``gamma`` starts at 1, or at
+``1 + 1/sqrt(d)`` with ``gamma_init="one_plus_inv_sqrt_d"`` (``d`` as for
+``DynamicScale``: ``d_model``, or the fan-in of the conv before the norm in a
+ResNet). ``hadamard=True``
 mixes the channels with a fixed rotation before ``gamma``: ``gamma * R f + beta``.
 
 The channels are on axis 1 of 4-D inputs (images, as BatchNorm2d) and on the
@@ -37,6 +40,8 @@ from __future__ import annotations
 
 import torch
 from torch import Tensor, nn
+
+GAMMA_INITS = ("one", "one_plus_inv_sqrt_d")
 
 
 def hadamard_rotation(n: int, generator: torch.Generator | None = None) -> Tensor:
@@ -79,6 +84,11 @@ class ElementwiseNorm(nn.Module):
             random state at construction (the run's seed), and kept in the
             checkpoint as the buffer ``rotation``; it is not trained.
             ``num_features`` must be a power of 2.
+        gamma_init: ``"one"``: ``gamma`` starts at 1. ``"one_plus_inv_sqrt_d"``: at
+            ``1 + 1/sqrt(d)``, ``d`` the fan-in of what produces the input:
+            ``num_features`` (``d_model`` in the Transformer), or, in a ResNet,
+            ``in_channels * k * k`` of the conv before the norm, which the
+            ResNet sets with ``set_fan_in``. ``beta`` starts at 0 either way.
     """
 
     def __init__(
@@ -92,8 +102,12 @@ class ElementwiseNorm(nn.Module):
         dropout: float = 0.0,
         dropout_channels: bool = False,
         hadamard: bool = False,
+        gamma_init: str = "one",
     ) -> None:
         super().__init__()
+        if gamma_init not in GAMMA_INITS:
+            raise ValueError(f"gamma_init must be one of {GAMMA_INITS}, got {gamma_init!r}")
+        self.gamma_init = gamma_init
         self.num_features = num_features
         self.channel_dim = channel_dim
         alpha = torch.full((num_features if per_channel_alpha else 1,), float(alpha_init))
@@ -103,6 +117,7 @@ class ElementwiseNorm(nn.Module):
         else:
             self.register_buffer("alpha", alpha)
         self.weight = nn.Parameter(torch.ones(num_features))
+        self.set_gamma(num_features)
         self.bias = nn.Parameter(torch.zeros(num_features)) if bias else None
         # No parameters or buffers: checkpoints load with any dropout.
         self.dropout_channels = dropout_channels
@@ -113,6 +128,16 @@ class ElementwiseNorm(nn.Module):
         self.hadamard = hadamard
         if hadamard:
             self.register_buffer("rotation", hadamard_rotation(num_features))
+
+    def set_gamma(self, d: int) -> None:
+        """Start ``gamma`` at ``1 + 1/sqrt(d)`` if ``gamma_init`` says so (else it stays)."""
+        if self.gamma_init == "one_plus_inv_sqrt_d":
+            with torch.no_grad():
+                self.weight.fill_(1 + d**-0.5)
+
+    def set_fan_in(self, fan_in: int) -> None:
+        """Called by a ResNet with the fan-in of the conv before the layer."""
+        self.set_gamma(fan_in)
 
     def squash(self, x: Tensor, alpha: Tensor) -> Tensor:
         raise NotImplementedError
@@ -144,7 +169,8 @@ class ElementwiseNorm(nn.Module):
     def extra_repr(self) -> str:
         return (f"{self.num_features}, alpha={self.alpha.numel()} value(s)"
                 f"{'' if self.learn_alpha else ' (fixed)'}, "
-                f"bias={self.bias is not None}")
+                f"bias={self.bias is not None}"
+                f"{', gamma from 1 + 1/sqrt(d)' if self.gamma_init != 'one' else ''}")
 
 
 class DynamicTanh(ElementwiseNorm):
@@ -187,6 +213,8 @@ class DynamicScale(ElementwiseNorm):
     def __init__(
         self, num_features: int, alpha_init: float | None = None, learn_alpha: bool = True, **kwargs
     ) -> None:
+        if not learn_alpha and kwargs.get("gamma_init", "one") != "one":
+            raise ValueError("learn_alpha=False starts gamma at 1/sqrt(d); it takes no gamma_init")
         self.automatic = alpha_init is None
         scale = num_features**-0.5 if alpha_init is None else alpha_init
         super().__init__(num_features, alpha_init=scale if learn_alpha else 1.0,
@@ -200,7 +228,9 @@ class DynamicScale(ElementwiseNorm):
         return self.alpha if self.learn_alpha else self.weight
 
     def set_fan_in(self, fan_in: int) -> None:
-        """Start the scale at ``1 / sqrt(fan_in)``, unless ``alpha_init`` was given."""
+        """Start the scale at ``1 / sqrt(fan_in)``, unless ``alpha_init`` was given, and
+        ``gamma`` at ``1 + 1 / sqrt(fan_in)`` if ``gamma_init`` says so."""
+        super().set_fan_in(fan_in)
         if self.automatic:
             with torch.no_grad():
                 self.initial_scale().fill_(fan_in**-0.5)
