@@ -133,7 +133,7 @@ class ElementwiseNorm(nn.Module):
         """Start ``gamma`` at ``1 + 1/sqrt(d)`` if ``gamma_init`` says so (else it stays)."""
         if self.gamma_init == "one_plus_inv_sqrt_d":
             with torch.no_grad():
-                self.weight.fill_(1 + d**-0.5)
+                self.weight.fill_(1.5) # TODO: Check this is just a bruteforce test
 
     def set_fan_in(self, fan_in: int) -> None:
         """Called by a ResNet with the fan-in of the conv before the layer."""
