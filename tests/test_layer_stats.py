@@ -158,7 +158,8 @@ def test_aggregate_and_plots(tmp_path):
 
 def test_presets_compose_the_training_configs():
     cifar = entry.preset_configs("cifar10", None, [])
-    assert list(cifar) == ["plain56", "resnet56", "resnet56_dyt", "resnet56_dyscale"]
+    assert list(cifar) == ["plain56", "resnet56", "resnet56_dyt", "resnet56_dyscale", "resnet56_none"]
+    assert cifar["resnet56_none"].model.norm_layer._target_ == "torch.nn.Identity"
     assert cifar["plain56"].model.residual is False and cifar["resnet56"].model.residual is True
     assert cifar["resnet56"].model.depth == 56
     assert cifar["resnet56_dyt"].model.norm_layer._target_.endswith("DynamicTanh")

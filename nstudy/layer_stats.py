@@ -2,7 +2,7 @@
 
 At initialization, a preset of models built from the training configs:
 
-    python nstudy/layer_stats.py --preset cifar10                # plain56, resnet56, +DyT, +dyscale
+    python nstudy/layer_stats.py --preset cifar10                # plain56, resnet56, +DyT, +dyscale, no norm
     python nstudy/layer_stats.py --preset imagenet data.root=/path/to/imagenet
     python nstudy/layer_stats.py --preset wmt14 --seeds 0 1 2    # Transformer base: LN, DyT, dyscale, none
 
@@ -60,6 +60,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "resnet56": [],
             "resnet56_dyt": ["norm=dyt"],
             "resnet56_dyscale": ["norm=dyscale"],
+            "resnet56_none": ["norm=none"],
         },
     },
     "imagenet": {
@@ -69,6 +70,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "resnet50": [],
             "resnet50_dyt": ["norm=dyt"],
             "resnet50_dyscale": ["norm=dyscale"],
+            "resnet50_none": ["norm=none"],
         },
     },
     "wmt14": {
