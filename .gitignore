@@ -1,4 +1,4 @@
-data/
+/data/
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -8,3 +8,4 @@ run.sh
 sync*
 .vscode/
 EXPERIMENTS.md
+venv/
