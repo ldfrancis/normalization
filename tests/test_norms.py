@@ -506,3 +506,25 @@ def test_gamma_init_reaches_the_layer_from_the_config():
                                            "model.norm_layer.gamma_init=one_plus_inv_sqrt_d"])
     model = instantiate(cfg.model)
     assert torch.allclose(model.bn1.weight, torch.full_like(model.bn1.weight, 1 + 27**-0.5))  # 3 x 3 x 3
+
+
+@pytest.mark.parametrize("cls", [DynamicTanh, DynamicSoftsign, DynamicScale])
+def test_gamma_from_a_number_in_every_layer(cls):
+    assert torch.equal(cls(16, gamma_init=1.5).weight, torch.full((16,), 1.5))
+    model = cifar_resnet(depth=8, norm_layer=partial(cls, gamma_init=1.5))
+    for _, norm in model.conv_norm_pairs():  # the fan-in does not change it
+        assert torch.equal(norm.weight, torch.full_like(norm.weight, 1.5))
+        assert torch.equal(norm.bias, torch.zeros_like(norm.bias))
+    if cls is DynamicScale:
+        assert torch.allclose(model.bn1.alpha, torch.tensor([27**-0.5]))  # alpha as before
+
+
+def test_numeric_gamma_init_from_the_command_line():
+    from hydra import compose, initialize_config_dir
+    from hydra.utils import instantiate
+
+    with initialize_config_dir(config_dir=str(Path(__file__).resolve().parents[1] / "config"), version_base=None):
+        cfg = compose("config", overrides=["+experiment=cifar10_resnet", "model.depth=8", "norm=dyscale",
+                                           "model.norm_layer.gamma_init=1.5"])
+    model = instantiate(cfg.model)
+    assert all(torch.equal(n.weight, torch.full_like(n.weight, 1.5)) for _, n in model.conv_norm_pairs())

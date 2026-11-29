@@ -18,7 +18,8 @@ BatchNorm and LayerNorm, so ``nstudy/norm_io.py`` can take them out to show
 ``f`` itself. ``alpha`` is one learned number per layer, or one per channel
 with ``per_channel_alpha=True``; ``learn_alpha=False`` keeps it fixed at its
 initial value. ``bias=False`` drops ``beta``. ``gamma`` starts at 1, or at
-``1 + 1/sqrt(d)`` with ``gamma_init="one_plus_inv_sqrt_d"`` (``d`` as for
+a given number (``gamma_init=1.5``), or at ``1 + 1/sqrt(d)`` with
+``gamma_init="one_plus_inv_sqrt_d"`` (``d`` as for
 ``DynamicScale``: ``d_model``, or the fan-in of the conv before the norm in a
 ResNet). ``hadamard=True``
 mixes the channels with a fixed rotation before ``gamma``: ``gamma * R f + beta``.
@@ -84,7 +85,8 @@ class ElementwiseNorm(nn.Module):
             random state at construction (the run's seed), and kept in the
             checkpoint as the buffer ``rotation``; it is not trained.
             ``num_features`` must be a power of 2.
-        gamma_init: ``"one"``: ``gamma`` starts at 1. ``"one_plus_inv_sqrt_d"``: at
+        gamma_init: ``"one"``: ``gamma`` starts at 1. A number: at that number,
+            in every layer. ``"one_plus_inv_sqrt_d"``: at
             ``1 + 1/sqrt(d)``, ``d`` the fan-in of what produces the input:
             ``num_features`` (``d_model`` in the Transformer), or, in a ResNet,
             ``in_channels * k * k`` of the conv before the norm, which the
@@ -102,11 +104,11 @@ class ElementwiseNorm(nn.Module):
         dropout: float = 0.0,
         dropout_channels: bool = False,
         hadamard: bool = False,
-        gamma_init: str = "one",
+        gamma_init: str | float = "one",
     ) -> None:
         super().__init__()
-        if gamma_init not in GAMMA_INITS:
-            raise ValueError(f"gamma_init must be one of {GAMMA_INITS}, got {gamma_init!r}")
+        if isinstance(gamma_init, str) and gamma_init not in GAMMA_INITS:
+            raise ValueError(f"gamma_init must be a number or one of {GAMMA_INITS}, got {gamma_init!r}")
         self.gamma_init = gamma_init
         self.num_features = num_features
         self.channel_dim = channel_dim
@@ -130,8 +132,11 @@ class ElementwiseNorm(nn.Module):
             self.register_buffer("rotation", hadamard_rotation(num_features))
 
     def set_gamma(self, d: int) -> None:
-        """Start ``gamma`` at ``1 + 1/sqrt(d)`` if ``gamma_init`` says so (else it stays)."""
-        if self.gamma_init == "one_plus_inv_sqrt_d":
+        """Start ``gamma`` as ``gamma_init`` says: a number, ``1 + 1/sqrt(d)`` or (``"one"``) 1."""
+        if not isinstance(self.gamma_init, str):
+            with torch.no_grad():
+                self.weight.fill_(float(self.gamma_init))
+        elif self.gamma_init == "one_plus_inv_sqrt_d":
             with torch.no_grad():
                 self.weight.fill_(1 + d**-0.5)
 
@@ -170,7 +175,7 @@ class ElementwiseNorm(nn.Module):
         return (f"{self.num_features}, alpha={self.alpha.numel()} value(s)"
                 f"{'' if self.learn_alpha else ' (fixed)'}, "
                 f"bias={self.bias is not None}"
-                f"{', gamma from 1 + 1/sqrt(d)' if self.gamma_init != 'one' else ''}")
+                f"{'' if self.gamma_init == 'one' else f', gamma_init={self.gamma_init}'}")
 
 
 class DynamicTanh(ElementwiseNorm):

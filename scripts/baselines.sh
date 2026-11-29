@@ -24,7 +24,8 @@
 #                     Hadamard rotation of the channels before gamma and beta),
 #           FIXED_ALPHA (set to 1, NORM=dyt|dyt_channel|dysoftsign: alpha stays at its initial
 #                     value; NORM=dyscale: no alpha, gamma starts at 1/sqrt(fan-in) instead),
-#           GAMMA_INIT (NORM=dyt|dyt_channel|dysoftsign|dyscale: one_plus_inv_sqrt_d starts gamma at
+#           GAMMA_INIT (NORM=dyt|dyt_channel|dysoftsign|dyscale: a number, e.g. 1.5, starts gamma
+#                     there; one_plus_inv_sqrt_d starts gamma at
 #                     1 + 1/sqrt(d), d the fan-in of the conv before the norm (ResNets) or d_model;
 #                     default: gamma from 1),
 #           OUT (run directory, default outputs/baselines/<data>_<model>[_<norm>][_lrmult<m>][_drop<p>|_drop2d<p>][_hadamard][_fixedalpha][_gamma_<init>]_seed<seed>).
