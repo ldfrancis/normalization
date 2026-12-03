@@ -13,7 +13,7 @@
 # DATA:  cifar10 | cifar100 | imagenet | wmt14_en_de
 # Optional: SEED (default 0), GPUS (default 1 for CIFAR, 8 otherwise),
 #           GPU (which GPU a single-GPU run uses, default 0),
-#           NORM (replaces the model's norm layers: dyt|dyt_channel|dysoftsign|none|batchnorm|layernorm|layernorm2d,
+#           NORM (replaces the model's norm layers: dyt|dyt_channel|dysoftsign|dyscale|identity|none|batchnorm|layernorm|layernorm2d,
 #                 see config/norm/; default: the model's own),
 #           FIRST_LAYER_LR_MULT (ResNets: multiplier of the learning rate for layer 1,
 #                     rising linearly with depth to 1 at the last layer; e.g. 0.1.
@@ -27,8 +27,16 @@
 #           GAMMA_INIT (NORM=dyt|dyt_channel|dysoftsign|dyscale: a number, e.g. 1.5, starts gamma
 #                     there; one_plus_inv_sqrt_d starts gamma at
 #                     1 + 1/sqrt(d), d the fan-in of the conv before the norm (ResNets) or d_model;
+#                     unit_rms sets gamma from the probe batch before training so every output
+#                     channel has RMS 1 (Dynamic Scale puts the layer-wide part in alpha);
 #                     default: gamma from 1),
-#           OUT (run directory, default outputs/baselines/<data>_<model>[_<norm>][_lrmult<m>][_drop<p>|_drop2d<p>][_hadamard][_fixedalpha][_gamma_<init>]_seed<seed>).
+#           SHORTCUT_NORM (ResNets with projection shortcuts, i.e. ImageNet: the norm of the 1x1
+#                     projection shortcuts alone, from config/norm/, e.g. identity for gamma * x + beta
+#                     with gamma from 1; GAMMA_INIT and the other norm options leave it alone.
+#                     Default: the same norm as the rest),
+#           STEM_NORM (ResNets: the norm after the first conv alone, from config/norm/, e.g. identity;
+#                     GAMMA_INIT and the other norm options leave it alone. Default: the same norm as the rest),
+#           OUT (run directory, default outputs/baselines/<data>_<model>[_<norm>][_lrmult<m>][_drop<p>|_drop2d<p>][_hadamard][_fixedalpha][_gamma_<init>][_stem_<norm>][_shortcut_<norm>]_seed<seed>).
 #
 #   MODEL=resnet56 DATA=cifar10 NORM=dyt ./scripts/baselines.sh
 #
@@ -73,7 +81,7 @@ case "$DATA:$MODEL" in
 esac
 
 GPUS=${GPUS:-$default_gpus}
-setting=${DATA}_${MODEL}${NORM:+_$NORM}${FIRST_LAYER_LR_MULT:+_lrmult$FIRST_LAYER_LR_MULT}${DROPOUT:+_drop$DROPOUT}${DROPOUT_CHANNELS:+_drop2d$DROPOUT_CHANNELS}${HADAMARD:+_hadamard}${FIXED_ALPHA:+_fixedalpha}${GAMMA_INIT:+_gamma_$GAMMA_INIT}
+setting=${DATA}_${MODEL}${NORM:+_$NORM}${FIRST_LAYER_LR_MULT:+_lrmult$FIRST_LAYER_LR_MULT}${DROPOUT:+_drop$DROPOUT}${DROPOUT_CHANNELS:+_drop2d$DROPOUT_CHANNELS}${HADAMARD:+_hadamard}${FIXED_ALPHA:+_fixedalpha}${GAMMA_INIT:+_gamma_$GAMMA_INIT}${STEM_NORM:+_stem_$STEM_NORM}${SHORTCUT_NORM:+_shortcut_$SHORTCUT_NORM}
 [[ -n "${NORM:-}" ]] && overrides+=("norm=$NORM")
 [[ -n "${DROPOUT:-}" ]] && overrides+=("model.norm_layer.dropout=$DROPOUT")
 if [[ -n "${DROPOUT_CHANNELS:-}" ]]; then
@@ -83,6 +91,9 @@ fi
 [[ -n "${HADAMARD:-}" ]] && overrides+=("model.norm_layer.hadamard=true")
 [[ -n "${FIXED_ALPHA:-}" ]] && overrides+=("model.norm_layer.learn_alpha=false")
 [[ -n "${GAMMA_INIT:-}" ]] && overrides+=("model.norm_layer.gamma_init=$GAMMA_INIT")
+# The config group norm, placed at model.shortcut_norm_layer instead of model.norm_layer.
+[[ -n "${SHORTCUT_NORM:-}" ]] && overrides+=("+norm@model.shortcut_norm_layer=$SHORTCUT_NORM")
+[[ -n "${STEM_NORM:-}" ]] && overrides+=("+norm@model.stem_norm_layer=$STEM_NORM")
 [[ -n "${FIRST_LAYER_LR_MULT:-}" ]] &&
   overrides+=("trainer.first_layer_lr_multiplier=$FIRST_LAYER_LR_MULT")
 OUT=${OUT:-outputs/baselines/${setting}_seed${SEED}}

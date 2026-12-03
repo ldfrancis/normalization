@@ -12,6 +12,8 @@ own, with no statistics over the batch or the features:
 * ``DynamicScale``: ``f = alpha * x``, with ``alpha`` starting at ``1 / sqrt(d)``
   (``d_model`` in the Transformer, the fan-in of the conv before the norm in a
   ResNet).
+* ``Identity``: ``f = x``, so the layer is ``gamma * x + beta``: only BatchNorm's
+  learned scale and shift, with no normalization at all.
 
 ``gamma`` and ``beta`` are per channel and named ``weight`` and ``bias``, as in
 BatchNorm and LayerNorm, so ``nstudy/norm_io.py`` can take them out to show
@@ -21,7 +23,10 @@ initial value. ``bias=False`` drops ``beta``. ``gamma`` starts at 1, or at
 a given number (``gamma_init=1.5``), or at ``1 + 1/sqrt(d)`` with
 ``gamma_init="one_plus_inv_sqrt_d"`` (``d`` as for
 ``DynamicScale``: ``d_model``, or the fan-in of the conv before the norm in a
-ResNet). ``hadamard=True``
+ResNet). ``gamma_init="unit_rms"`` starts ``gamma`` at 1 and leaves it to
+``calibrate_unit_rms``, which sets it from a batch so that every channel of
+every layer's output has RMS 1 at initialization (``DynamicScale`` moves the
+layer-wide part of that scale into ``alpha``). ``hadamard=True``
 mixes the channels with a fixed rotation before ``gamma``: ``gamma * R f + beta``.
 
 The channels are on axis 1 of 4-D inputs (images, as BatchNorm2d) and on the
@@ -39,10 +44,12 @@ and a config file in ``config/norm/`` that names it.
 
 from __future__ import annotations
 
+from typing import Any, Callable
+
 import torch
 from torch import Tensor, nn
 
-GAMMA_INITS = ("one", "one_plus_inv_sqrt_d")
+GAMMA_INITS = ("one", "one_plus_inv_sqrt_d", "unit_rms")
 
 
 def hadamard_rotation(n: int, generator: torch.Generator | None = None) -> Tensor:
@@ -90,7 +97,9 @@ class ElementwiseNorm(nn.Module):
             ``1 + 1/sqrt(d)``, ``d`` the fan-in of what produces the input:
             ``num_features`` (``d_model`` in the Transformer), or, in a ResNet,
             ``in_channels * k * k`` of the conv before the norm, which the
-            ResNet sets with ``set_fan_in``. ``beta`` starts at 0 either way.
+            ResNet sets with ``set_fan_in``. ``"unit_rms"``: at 1 here, then
+            set from a batch by ``calibrate_unit_rms`` so that each channel of
+            the output has RMS 1. ``beta`` starts at 0 either way.
     """
 
     def __init__(
@@ -144,6 +153,11 @@ class ElementwiseNorm(nn.Module):
         """Called by a ResNet with the fan-in of the conv before the layer."""
         self.set_gamma(fan_in)
 
+    @torch.no_grad()
+    def set_unit_rms_scale(self, scale: Tensor) -> None:
+        """Multiply the output of each channel by ``scale`` (``calibrate_unit_rms``): here ``gamma = scale``."""
+        self.weight.copy_(scale)
+
     def squash(self, x: Tensor, alpha: Tensor) -> Tensor:
         raise NotImplementedError
 
@@ -176,6 +190,67 @@ class ElementwiseNorm(nn.Module):
                 f"{'' if self.learn_alpha else ' (fixed)'}, "
                 f"bias={self.bias is not None}"
                 f"{'' if self.gamma_init == 'one' else f', gamma_init={self.gamma_init}'}")
+
+
+def unit_rms_layers(model: nn.Module) -> list[tuple[str, ElementwiseNorm]]:
+    """The layers of ``model`` whose ``gamma`` waits for ``calibrate_unit_rms``."""
+    return [(name, m) for name, m in model.named_modules()
+            if isinstance(m, ElementwiseNorm) and m.gamma_init == "unit_rms"]
+
+
+@torch.no_grad()
+def calibrate_unit_rms(model: nn.Module, run: Callable[[nn.Module], Any], eps: float = 1e-6) -> dict[str, Tensor]:
+    """Set ``gamma`` of every ``gamma_init="unit_rms"`` layer so each output channel has RMS 1.
+
+    ``run(model)`` does one forward pass on a batch. As each layer runs, its
+    output before ``gamma``, ``u = (R) squash(x, alpha)`` (``beta`` is 0 at
+    initialization and left out), gets ``gamma_c = 1 / RMS_c(u)``, the RMS of
+    channel ``c`` over every other axis (examples, positions); the layer's
+    output is rescaled on the spot, so every later layer is calibrated on
+    inputs the earlier ones have already rescaled, all in one pass. At
+    initialization this is what BatchNorm with ``gamma = 1`` gives on the same
+    batch (per channel, before ``beta``). A channel with RMS below ``eps``
+    (all zero) keeps ``gamma = 1``. ``DynamicScale`` puts the layer-wide part
+    of the scale in ``alpha`` instead (see its ``set_unit_rms_scale``).
+
+    The pass runs in eval mode (no dropout) and the mode is restored. In a
+    Transformer the RMS includes the padding positions of the batch. A layer
+    run more than once in the pass is calibrated on its first call. Returns
+    the new ``gamma`` of each calibrated layer, by name.
+    """
+    layers = unit_rms_layers(model)
+    if not layers:
+        return {}
+    done: dict[str, Tensor] = {}
+
+    def calibrate(name: str):
+        def hook(module: ElementwiseNorm, inputs, output: Tensor) -> Tensor | None:
+            if name in done:
+                return None
+            gamma = module.per_channel(module.weight, output)
+            beta = 0 if module.bias is None else module.per_channel(module.bias, output)
+            u = (output - beta) / gamma
+            axis = module.channel_axis(output) % output.dim()
+            rms = u.float().pow(2).mean(dim=[d for d in range(u.dim()) if d != axis]).sqrt()
+            scale = torch.where(rms > eps, 1 / rms.clamp_min(eps), torch.ones_like(rms))
+            module.set_unit_rms_scale(scale.to(module.weight))
+            done[name] = module.weight.detach().clone()
+            return u * module.per_channel(scale.to(u.dtype), output) + beta
+        return hook
+
+    handles = [module.register_forward_hook(calibrate(name)) for name, module in layers]
+    training = model.training
+    model.eval()
+    try:
+        run(model)
+    finally:
+        model.train(training)
+        for handle in handles:
+            handle.remove()
+    missed = [name for name, _ in layers if name not in done]
+    if missed:
+        raise RuntimeError(f"the calibration pass did not run these unit_rms layers: {missed}")
+    return done
 
 
 class DynamicTanh(ElementwiseNorm):
@@ -240,8 +315,48 @@ class DynamicScale(ElementwiseNorm):
             with torch.no_grad():
                 self.initial_scale().fill_(fan_in**-0.5)
 
+    @torch.no_grad()
+    def set_unit_rms_scale(self, scale: Tensor) -> None:
+        """Multiply the output of each channel by ``scale``, split between ``alpha`` and ``gamma``.
+
+        ``alpha`` takes the layer-wide part, the RMS of ``scale`` over the
+        channels, and ``gamma`` the rest, about 1 per channel. The output is
+        the same as with all of it in ``gamma``, but training is not: ``alpha``
+        is one number for the whole layer, so its gradient sums over every
+        channel times ``gamma``, and with ``gamma`` of 10-40 (the RMS of
+        ``x / sqrt(d)`` is small) SGD at a learning rate of 0.1 diverged within
+        10 updates of a CIFAR ResNet. With the scale in ``alpha`` it trains as
+        ``gamma = 1`` does.
+        """
+        if not self.learn_alpha:  # cannot happen: __init__ refuses gamma_init with a fixed alpha
+            raise ValueError("unit_rms needs a learned alpha")
+        layer = scale.pow(2).mean().sqrt()
+        self.alpha.mul_(layer)
+        self.weight.copy_(scale / layer)
+
     def squash(self, x: Tensor, alpha: Tensor) -> Tensor:
         return alpha * x
+
+
+class Identity(ElementwiseNorm):
+    """``gamma * f(x) + beta`` with ``f`` the identity: ``gamma * x + beta``, keeping only the
+    per-channel scale and shift (``gamma`` from 1, ``beta`` from 0).
+
+    So it starts as the identity. Meant for the projection shortcuts of a ResNet
+    (``shortcut_norm_layer`` in ``nstudy.core.model``) next to a DyT or DyS main path: a
+    DyS norm there starts at ``x / sqrt(d)`` and shrinks the stream at every stage.
+    ``alpha`` is fixed at 1 (a buffer, not trained) and takes no ``alpha_init``.
+    """
+
+    def __init__(self, num_features: int, **kwargs) -> None:
+        for name in ("alpha_init", "learn_alpha", "per_channel_alpha"):
+            if name in kwargs:
+                raise ValueError(f"Identity has no alpha; it takes no {name}")
+        super().__init__(num_features, alpha_init=1.0, learn_alpha=False, **kwargs)
+
+    def squash(self, x: Tensor, alpha: Tensor) -> Tensor:
+        return x
+
 
 class LayerNorm2d(nn.GroupNorm):
     """LayerNorm for conv feature maps: each image normalized over (C, H, W).

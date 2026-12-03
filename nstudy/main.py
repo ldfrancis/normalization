@@ -30,9 +30,10 @@ from omegaconf import DictConfig, OmegaConf
 
 from nstudy.core import distributed
 from nstudy.core.model import ResNet
+from nstudy.core.norms import calibrate_unit_rms, unit_rms_layers
 from nstudy.core.probes import ProbeRecorder, model_probes
 from nstudy.core.tracking import WandbLogger, run_tags
-from nstudy.core.trainer import Logger, Trainer, layerwise_lr_groups
+from nstudy.core.trainer import Logger, Trainer, layerwise_lr_groups, pick_device
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +53,27 @@ def build_probes(cfg: DictConfig, model: torch.nn.Module, loaders: dict) -> Prob
         bins=cfg.probe.bins,
         seed=cfg.seed,
     )
+
+
+def calibrate_gamma(model: torch.nn.Module, loaders: dict, task: Any) -> None:
+    """Set ``gamma`` of the ``gamma_init=unit_rms`` norm layers on the probe batch.
+
+    One forward pass on the data's fixed probe batch (the first training batch
+    if there is none), so every output channel of those layers has RMS 1; see
+    ``nstudy.core.norms.calibrate_unit_rms``. Under DDP each process calibrates
+    on its own batch and DistributedDataParallel then copies rank 0's
+    ``gamma`` to every process, so all start the same.
+    """
+    if not unit_rms_layers(model):
+        return
+    loader = loaders["probe"] if "probe" in loaders else loaders["train"]
+    batch = next(iter(loader))
+    device = pick_device()
+    model.to(device)
+    gammas = calibrate_unit_rms(model, lambda m: task.forward(m, batch, device))
+    for name, gamma in gammas.items():
+        log.info("unit_rms gamma of %s: mean %.4g, min %.4g, max %.4g",
+                 name, gamma.mean().item(), gamma.min().item(), gamma.max().item())
 
 
 def optimizer_params(cfg: DictConfig, model: torch.nn.Module) -> Any:
@@ -74,13 +96,18 @@ def build_trainer(cfg: DictConfig, output_dir: str, logger: Logger | None = None
     # Rank 0 downloads and caches the data before the other processes read it.
     with distributed.main_process_first():
         loaders = instantiate(cfg.data)
+    task = instantiate(cfg.trainer.task)
+    # Before the probes, so their first measurement sees the calibrated model;
+    # a resumed run takes gamma from its checkpoint instead.
+    if cfg.resume_from is None:
+        calibrate_gamma(model, loaders, task)
     probes = build_probes(cfg, model, loaders)
     optimizer = instantiate(cfg.trainer.optimizer)(optimizer_params(cfg, model))
     scheduler = instantiate(cfg.trainer.scheduler)(optimizer)
     trainer = Trainer(
         model=model,
         loaders=loaders,
-        task=instantiate(cfg.trainer.task),
+        task=task,
         optimizer=optimizer,
         scheduler=scheduler,
         max_steps=cfg.trainer.max_steps,

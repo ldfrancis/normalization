@@ -11,3 +11,8 @@ stride_in_3x3: false
 norm_layer:
   _target_: torch.nn.BatchNorm2d
   _partial_: true
+# The norm of the projection shortcuts (shortcut B) alone, in place of norm_layer; null: norm_layer.
+# E.g. {_target_: nstudy.core.norms.Identity, _partial_: true}: gamma * x + beta (SHORTCUT_NORM=identity).
+shortcut_norm_layer: null
+# The norm after the first conv (bn1) alone, in place of norm_layer; null: norm_layer (STEM_NORM=identity).
+stem_norm_layer: null

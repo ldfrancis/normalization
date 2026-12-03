@@ -1,0 +1,12 @@
+# @package model.norm_layer
+# gamma * x + beta (nstudy/core/norms.py): the identity with BatchNorm's learned per-channel
+# scale and shift, no normalization. gamma starts at 1, beta at 0.
+_target_: nstudy.core.norms.Identity
+_partial_: true
+# gamma's initial value: one (1), a number (e.g. 1.5), one_plus_inv_sqrt_d or unit_rms (see dyt.yaml).
+gamma_init: one
+# false drops beta; a ResNet's convs then have no bias at all.
+bias: true
+dropout: 0.0
+dropout_channels: false
+hadamard: false

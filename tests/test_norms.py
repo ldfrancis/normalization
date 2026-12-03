@@ -9,7 +9,7 @@ from torch import nn
 
 from nstudy.core import evaluator, norm_io
 from nstudy.core.model import Transformer, cifar_resnet, imagenet_resnet
-from nstudy.core.norms import (DynamicScale, DynamicSoftsign, DynamicTanh, ElementwiseNorm,
+from nstudy.core.norms import (Identity, DynamicScale, DynamicSoftsign, DynamicTanh, ElementwiseNorm,
                                LayerNorm2d, hadamard_rotation)
 from nstudy.core.probes import model_probes
 from nstudy.core.tracking import run_tags
@@ -528,3 +528,157 @@ def test_numeric_gamma_init_from_the_command_line():
                                            "model.norm_layer.gamma_init=1.5"])
     model = instantiate(cfg.model)
     assert all(torch.equal(n.weight, torch.full_like(n.weight, 1.5)) for _, n in model.conv_norm_pairs())
+
+
+def output_rms_per_channel(model, x):
+    """RMS of each channel of every norm layer's output, in a plain forward pass."""
+    found = {}
+    hooks = [m.register_forward_hook(lambda m, i, o, n=n: found.__setitem__(n, o.pow(2).mean((0, 2, 3)).sqrt()))
+             for n, m in model.named_modules() if isinstance(m, DynamicTanh | DynamicSoftsign | DynamicScale)]
+    model.eval()
+    with torch.no_grad():
+        model(x)
+    for h in hooks:
+        h.remove()
+    return found
+
+
+@pytest.mark.parametrize("cls", [DynamicTanh, DynamicSoftsign, DynamicScale])
+def test_unit_rms_gives_every_channel_rms_one(cls):
+    from nstudy.core.norms import calibrate_unit_rms, unit_rms_layers
+
+    torch.manual_seed(0)
+    model = cifar_resnet(depth=8, norm_layer=partial(cls, gamma_init="unit_rms"))
+    assert all(torch.equal(n.weight, torch.ones_like(n.weight)) for _, n in unit_rms_layers(model))
+    x = torch.randn(16, 3, 32, 32)
+    model.train()
+    gammas = calibrate_unit_rms(model, lambda m: m(x))
+    assert set(gammas) == {name for name, _ in unit_rms_layers(model)} and len(gammas) == 7
+    assert model.training  # the mode is restored
+    # Every layer, the late ones included, has RMS 1 per channel in a plain pass afterwards:
+    # each was calibrated on inputs the earlier layers had already rescaled.
+    for name, rms in output_rms_per_channel(model, x).items():
+        assert torch.allclose(rms, torch.ones_like(rms), atol=1e-4), name
+    assert all(torch.equal(n.bias, torch.zeros_like(n.bias)) for _, n in unit_rms_layers(model))
+    if cls is DynamicScale:  # the layer-wide scale is in alpha, gamma is about 1 per channel
+        for _, n in unit_rms_layers(model):
+            assert n.weight.pow(2).mean().sqrt().item() == pytest.approx(1, rel=1e-5)
+            assert n.alpha.item() > 2 * n.num_features ** -0.5 / 3
+
+
+def test_unit_rms_matches_batchnorm_at_initialization():
+    from nstudy.core.norms import calibrate_unit_rms
+
+    # DyScale is linear, so with per-channel unit RMS (and inputs of mean ~0 after
+    # the first layer is calibrated) its stem output matches BatchNorm's in train mode
+    # up to BatchNorm subtracting the mean.
+    x = torch.randn(32, 3, 32, 32)
+    torch.manual_seed(0)
+    dys = cifar_resnet(depth=8, norm_layer=partial(DynamicScale, gamma_init="unit_rms"))
+    calibrate_unit_rms(dys, lambda m: m(x))
+    torch.manual_seed(0)
+    bn = cifar_resnet(depth=8, norm_layer=partial(nn.BatchNorm2d))
+    assert torch.equal(dys.conv1.weight, bn.conv1.weight)
+    z = bn.conv1(x)
+    expected = z / z.pow(2).mean((0, 2, 3), keepdim=True).sqrt()
+    assert torch.allclose(dys.bn1(dys.conv1(x)), expected, atol=1e-5)
+
+
+def test_unit_rms_leaves_other_layers_alone_and_needs_the_layers_to_run():
+    from nstudy.core.norms import calibrate_unit_rms
+
+    model = cifar_resnet(depth=8, norm_layer=partial(DynamicTanh, gamma_init=1.5))
+    assert calibrate_unit_rms(model, lambda m: m(torch.randn(2, 3, 32, 32))) == {}
+    assert all(torch.equal(n.weight, torch.full_like(n.weight, 1.5)) for _, n in model.conv_norm_pairs())
+    layer = DynamicTanh(4, gamma_init="unit_rms")
+    with pytest.raises(RuntimeError):
+        calibrate_unit_rms(layer, lambda m: None)
+    with pytest.raises(ValueError):
+        DynamicScale(16, learn_alpha=False, gamma_init="unit_rms")
+
+
+def test_unit_rms_in_a_transformer_uses_the_feature_axis():
+    from nstudy.core.model import Transformer
+    from nstudy.core.norms import calibrate_unit_rms
+
+    torch.manual_seed(0)
+    model = Transformer(50, d_model=16, num_heads=2, num_layers=2, d_ff=32,
+                        norm_layer=partial(DynamicTanh, gamma_init="unit_rms"), norm_first=True)
+    src = torch.randint(3, 50, (4, 7))
+    tgt = torch.randint(3, 50, (4, 5))
+    gammas = calibrate_unit_rms(model, lambda m: m(src, tgt))
+    assert gammas and all(g.shape == (16,) for g in gammas.values())
+    assert all((g > 0).all() for g in gammas.values())
+
+
+def test_identity_is_gamma_x_plus_beta_and_starts_as_the_identity():
+    layer = Identity(4)
+    x = torch.randn(2, 4, 3, 3)
+    assert torch.equal(layer(x), x)
+    assert [name for name, _ in layer.named_parameters()] == ["weight", "bias"]  # alpha is a buffer
+    randomized(layer)
+    expected = x * layer.weight.view(1, 4, 1, 1) + layer.bias.view(1, 4, 1, 1)
+    assert torch.allclose(layer(x), expected)
+    tokens = torch.randn(2, 5, 4)
+    assert torch.allclose(layer(tokens), tokens * layer.weight + layer.bias)
+    assert Identity(4, gamma_init=2.0).weight.eq(2).all()
+    with pytest.raises(ValueError):
+        Identity(4, alpha_init=0.5)
+
+
+@pytest.mark.parametrize("norm", [DynamicScale, partial(DynamicTanh, gamma_init=2.0)])
+def test_resnet_shortcut_norm_layer_replaces_only_the_projection_norms(norm):
+    torch.manual_seed(0)
+    model = imagenet_resnet(depth=50, num_classes=5, norm_layer=norm, shortcut_norm_layer=Identity)
+    shortcuts = [getattr(model, s)[0].downsample[1] for s in model.stage_names]
+    assert all(type(m) is Identity for m in shortcuts)
+    assert all(m.weight.eq(1).all() and m.bias.eq(0).all() and m.alpha.eq(1).all() for m in shortcuts)
+    others = [m for m in model.modules() if isinstance(m, ElementwiseNorm) and type(m) is not Identity]
+    assert len(others) == 49 and all(type(m) is type(model.bn1) for m in others)  # 53 norms, 4 shortcuts
+    # Without the option, the shortcuts take norm_layer as before.
+    torch.manual_seed(0)
+    plain = imagenet_resnet(depth=50, num_classes=5, norm_layer=norm)
+    assert type(plain.layer1[0].downsample[1]) is not Identity
+    assert model(torch.randn(2, 3, 64, 64)).isfinite().all()
+
+
+def test_shortcut_norm_config_composes_from_the_norm_group():
+    from hydra import compose, initialize_config_dir
+    from hydra.utils import instantiate
+
+    overrides = ["+experiment=imagenet_resnet", "model.depth=50", "model.num_classes=5", "norm=dyscale",
+                 "model.norm_layer.gamma_init=2", "+norm@model.shortcut_norm_layer=identity"]
+    with initialize_config_dir(config_dir=str(CONFIG_DIR), version_base=None):
+        cfg = compose("config", overrides=overrides)
+    model = instantiate(cfg.model)
+    assert type(model.layer2[0].downsample[1]) is Identity
+    assert model.layer2[0].downsample[1].weight.eq(1).all()  # gamma_init is the main norm's only
+    assert model.layer2[0].bn1.weight.eq(2).all()
+
+
+def test_resnet_stem_norm_layer_replaces_only_the_stem_norm():
+    torch.manual_seed(0)
+    model = imagenet_resnet(depth=50, num_classes=5, norm_layer=DynamicScale,
+                            stem_norm_layer=Identity, shortcut_norm_layer=Identity)
+    assert type(model.bn1) is Identity and model.bn1.weight.eq(1).all()
+    assert type(model.layer1[0].bn1) is DynamicScale and type(model.layer1[0].downsample[1]) is Identity
+    assert sum(type(m) is DynamicScale for m in model.modules()) == 48  # the branch norms
+    x = torch.randn(2, 3, 64, 64)
+    stem = model.maxpool(model.relu(model.conv1(x)))  # Identity starts as x
+    assert torch.allclose(model.maxpool(model.relu(model.bn1(model.conv1(x)))), stem)
+    assert type(cifar_resnet(depth=8, norm_layer=DynamicTanh, stem_norm_layer=Identity).bn1) is Identity
+
+
+def test_stem_and_shortcut_norm_configs_compose():
+    from hydra import compose, initialize_config_dir
+    from hydra.utils import instantiate
+
+    overrides = ["+experiment=imagenet_resnet", "model.depth=50", "model.num_classes=5", "norm=dyscale",
+                 "model.norm_layer.gamma_init=2", "+norm@model.shortcut_norm_layer=identity",
+                 "+norm@model.stem_norm_layer=identity"]
+    with initialize_config_dir(config_dir=str(CONFIG_DIR), version_base=None):
+        cfg = compose("config", overrides=overrides)
+    model = instantiate(cfg.model)
+    assert type(model.bn1) is Identity and model.bn1.weight.eq(1).all()
+    assert type(model.layer2[0].downsample[1]) is Identity
+    assert type(model.layer2[0].bn1) is DynamicScale and model.layer2[0].bn1.weight.eq(2).all()

@@ -38,7 +38,7 @@ import csv
 import json
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import torch
 from hydra import compose, initialize_config_dir
@@ -46,6 +46,7 @@ from hydra.utils import instantiate
 from omegaconf import DictConfig, OmegaConf
 
 from nstudy.core import layer_stats
+from nstudy.core.norms import calibrate_unit_rms
 from nstudy.core.trainer import pick_device
 
 log = logging.getLogger("layer_stats")
@@ -124,9 +125,14 @@ class Batches:
 
 
 def build_model(
-    cfg: DictConfig, seed: int, checkpoint: Path | None, device: torch.device
+    cfg: DictConfig, seed: int, checkpoint: Path | None, device: torch.device,
+    calibrate: Callable[[torch.nn.Module], Any] | None = None,
 ) -> tuple[torch.nn.Module, int]:
-    """The model initialized from ``seed``, or loaded from ``checkpoint``, and its training step."""
+    """The model initialized from ``seed``, or loaded from ``checkpoint``, and its training step.
+
+    ``calibrate(model)`` runs a forward pass that sets ``gamma`` of the
+    ``gamma_init=unit_rms`` layers of a new model (see ``calibrate_unit_rms``).
+    """
     torch.manual_seed(seed)
     model = instantiate(cfg.model)
     step = 0
@@ -134,7 +140,10 @@ def build_model(
         state = torch.load(checkpoint, map_location="cpu")
         model.load_state_dict(state["model"])
         step = int(state["step"])
-    return model.to(device), step
+    model.to(device)
+    if checkpoint is None and calibrate is not None:
+        calibrate_unit_rms(model, calibrate)  # gamma_init=unit_rms, as main.py does before training
+    return model, step
 
 
 def write_csv(path: Path, fields: list[str], rows: list[dict[str, Any]]) -> None:
@@ -233,7 +242,8 @@ def main() -> None:
         batch, task = batches.get(cfg)
         results[name] = []
         for seed in seeds[name]:
-            model, steps[name] = build_model(cfg, seed, checkpoints[name], device)
+            model, steps[name] = build_model(cfg, seed, checkpoints[name], device,
+                                             calibrate=lambda m: task.forward(m, batch, device))
             measurement = layer_stats.measure(model, batch, task, device, mode)
             if not trained:  # the block cosine is for trained models only
                 measurement.blocks = []

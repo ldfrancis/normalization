@@ -9,6 +9,8 @@ per_channel_alpha: false
 learn_alpha: true
 # gamma's initial value: one (1), a number (e.g. 1.5, in every layer), or one_plus_inv_sqrt_d (1 + 1/sqrt(d), d = d_model in the
 # Transformer or the fan-in in_channels * k * k of the conv before the norm in a ResNet).
+# unit_rms: set from the first batch before training so every output channel has RMS 1
+# (per channel, as BatchNorm at initialization; see calibrate_unit_rms).
 # beta starts at 0 either way.
 gamma_init: one
 # false drops beta; a ResNet's convs then have no bias at all.

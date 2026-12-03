@@ -14,6 +14,9 @@ The Transformer from Vaswani et al., "Attention Is All You Need" (2017):
 
 Every normalization layer is created through ``norm_layer``, a callable that
 takes the number of channels (or the model dimension) and returns a module.
+The ResNets take ``stem_norm_layer`` for the norm after the first conv alone
+and ``shortcut_norm_layer`` for the norms of the projection shortcuts (option B)
+alone; by default both use ``norm_layer`` too.
 """
 
 from __future__ import annotations
@@ -73,7 +76,7 @@ class BasicBlock(nn.Module):
 
     def __init__(
         self, in_channels: int, width: int, stride: int, norm_layer: NormLayer, shortcut: str,
-        residual: bool = True,
+        residual: bool = True, shortcut_norm_layer: NormLayer | None = None,
     ) -> None:
         super().__init__()
         self.residual = residual
@@ -82,7 +85,8 @@ class BasicBlock(nn.Module):
         self.conv2 = conv3x3(width, width)
         self.bn2 = norm_layer(width)
         self.relu = nn.ReLU(inplace=True)
-        self.downsample = (make_shortcut(shortcut, in_channels, width, stride, norm_layer)
+        self.downsample = (make_shortcut(shortcut, in_channels, width, stride,
+                                         shortcut_norm_layer or norm_layer)
                            if residual else None)
 
     def forward(self, x: Tensor) -> Tensor:
@@ -112,6 +116,7 @@ class Bottleneck(nn.Module):
         shortcut: str,
         residual: bool = True,
         stride_in_3x3: bool = False,
+        shortcut_norm_layer: NormLayer | None = None,
     ) -> None:
         super().__init__()
         self.residual = residual
@@ -124,7 +129,8 @@ class Bottleneck(nn.Module):
         self.conv3 = conv1x1(width, out_channels)
         self.bn3 = norm_layer(out_channels)
         self.relu = nn.ReLU(inplace=True)
-        self.downsample = (make_shortcut(shortcut, in_channels, out_channels, stride, norm_layer)
+        self.downsample = (make_shortcut(shortcut, in_channels, out_channels, stride,
+                                         shortcut_norm_layer or norm_layer)
                            if residual else None)
 
     def forward(self, x: Tensor) -> Tensor:
@@ -152,6 +158,10 @@ class ResNet(nn.Module):
         norm_layer: callable mapping a channel count to a normalization module.
         residual: False builds the plain net of the same depth (no shortcuts).
         block_kwargs: extra keyword arguments passed to every block.
+        shortcut_norm_layer: the norm of the projection shortcuts (option B) in
+            place of ``norm_layer``, e.g. ``nstudy.core.norms.Identity``; None: ``norm_layer``.
+        stem_norm_layer: the norm after the first conv (``bn1``) in place of
+            ``norm_layer``; None: ``norm_layer``.
     """
 
     def __init__(
@@ -165,6 +175,8 @@ class ResNet(nn.Module):
         norm_layer: NormLayer = nn.BatchNorm2d,
         residual: bool = True,
         block_kwargs: dict | None = None,
+        shortcut_norm_layer: NormLayer | None = None,
+        stem_norm_layer: NormLayer | None = None,
     ) -> None:
         super().__init__()
         self.residual = residual
@@ -180,7 +192,7 @@ class ResNet(nn.Module):
             self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
         else:
             raise ValueError(f"stem must be 'cifar' or 'imagenet', got {stem!r}")
-        self.bn1 = norm_layer(widths[0])
+        self.bn1 = (stem_norm_layer or norm_layer)(widths[0])
         self.relu = nn.ReLU(inplace=True)
 
         self.stage_names = []
@@ -192,7 +204,7 @@ class ResNet(nn.Module):
                 stride = 2 if index > 0 and block_index == 0 else 1
                 blocks.append(
                     block(in_channels, width, stride, norm_layer, shortcut,
-                          residual=residual, **block_kwargs)
+                          residual=residual, shortcut_norm_layer=shortcut_norm_layer, **block_kwargs)
                 )
                 in_channels = width * block.expansion
             name = f"layer{index + 1}"
@@ -251,6 +263,8 @@ def cifar_resnet(
     norm_layer: NormLayer = nn.BatchNorm2d,
     shortcut: str = "A",
     residual: bool = True,
+    shortcut_norm_layer: NormLayer | None = None,
+    stem_norm_layer: NormLayer | None = None,
 ) -> ResNet:
     """ResNet-``depth`` for 32x32 inputs, with ``depth = 6n + 2`` (Section 4.2).
 
@@ -268,6 +282,8 @@ def cifar_resnet(
         shortcut=shortcut,
         norm_layer=norm_layer,
         residual=residual,
+        shortcut_norm_layer=shortcut_norm_layer,
+        stem_norm_layer=stem_norm_layer,
     )
 
 
@@ -278,6 +294,8 @@ def imagenet_resnet(
     shortcut: str = "B",
     stride_in_3x3: bool = False,
     residual: bool = True,
+    shortcut_norm_layer: NormLayer | None = None,
+    stem_norm_layer: NormLayer | None = None,
 ) -> ResNet:
     """ResNet-``depth`` for 224x224 inputs, with depth in {18, 34, 50, 101, 152} (Table 1).
 
@@ -298,6 +316,8 @@ def imagenet_resnet(
         norm_layer=norm_layer,
         residual=residual,
         block_kwargs={"stride_in_3x3": stride_in_3x3} if block is Bottleneck else None,
+        shortcut_norm_layer=shortcut_norm_layer,
+        stem_norm_layer=stem_norm_layer,
     )
 
 
